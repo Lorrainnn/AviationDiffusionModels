@@ -157,7 +157,7 @@ class TrajectoryDiT(nn.Module):
         mask[:obs_len, obs_len:] = True                      # hint: True
         self.register_buffer("attn_mask", mask)
 
-    def forward(self, x_obs, x_t, t, t_rel):
+    def forward(self, x_obs, x_t, t, t_rel, text_condition=None):
         """
         x_obs:  (B, 43, 6)  — normalized observed context
         x_t:    (B, 43, 6)  — noisy future trajectory
@@ -189,6 +189,11 @@ class TrajectoryDiT(nn.Module):
         cond = self.tflow_mlp(
             sinusoidal_embedding(t.float() * 1000.0, tokens.shape[-1]) # hint: * 1000.0
         )   # (B, d_model)
+
+        if text_condition is not None:
+            if text_condition.shape != cond.shape:
+                raise ValueError("text_condition must have shape (batch, d_model)")
+            cond = cond + text_condition
 
         # Step 5: pass through all transformer blocks
         for block in self.blocks:

@@ -51,7 +51,8 @@ def forward_cfm(x_0, t):
     return x_t, noise, v_tgt
 
 
-def euler_sample(model, obs, t_rel, n_samples=20, n_steps=20, device="cuda"):
+def euler_sample(model, obs, t_rel, n_samples=20, n_steps=20, device="cuda",
+                 text_condition=None):
     """
     CFM inference — simple Euler ODE integration from noise to data.
     Much simpler than DDIM: just follow the velocity field step by step.
@@ -64,6 +65,12 @@ def euler_sample(model, obs, t_rel, n_samples=20, n_steps=20, device="cuda"):
     Returns: (n_samples, B, 43, 6) predicted futures
     """
     B  = obs.shape[0]
+    if n_steps < 1 or n_samples < 1:
+        raise ValueError("n_steps and n_samples must be positive")
+    condition_kwargs = {}
+    if text_condition is not None:
+        condition_kwargs["text_condition"] = text_condition.unsqueeze(0).expand(
+            n_samples, -1, -1).reshape(n_samples * B, -1)
     dt = 1.0 / n_steps                         # hint: 1.0 / n_steps
 
     # Repeat obs and t_rel for all samples (same trick as DDIM)
@@ -85,7 +92,7 @@ def euler_sample(model, obs, t_rel, n_samples=20, n_steps=20, device="cuda"):
             # Predict velocity field at current position and time
             # NOTE: CFM model takes t directly as float in (0,1)
             # not t/T like DDIM — t is already in (0,1)
-            v_pred = model(obs_rep, x, t_tensor, trel_rep)
+            v_pred = model(obs_rep, x, t_tensor, trel_rep, **condition_kwargs)
             # hint: (obs_rep, x, t_tensor, trel_rep)
 
             # Euler step: move in direction of predicted velocity

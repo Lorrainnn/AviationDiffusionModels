@@ -8,13 +8,13 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=2
 #SBATCH --time=12:00:00
-#SBATCH --array=0-3
+#SBATCH --array=0-0
 #SBATCH --output=logs/eval_%A_%a.out
 #SBATCH --error=logs/eval_%A_%a.err
 
 # one array task per model, each on its own GPU, each does K=5 first and then K=20.
 # run `mkdir -p logs` BEFORE sbatch.
-MODELS=(CFM-NewSplit RoPE-OG RoPE-TS RoPE-TS-Impose)
+MODELS=(CFM-NewSplit)
 MODEL=${MODELS[$SLURM_ARRAY_TASK_ID]}
 
 module load anaconda3

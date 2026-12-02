@@ -51,24 +51,6 @@ MODEL_REGISTRY = {
         "type":  "cfm",
         "arch":  "dit",
     },
-    "cfm_rope_og": {
-        "name":  "CFM RoPE OG",
-        "ckpt":  str(ROOT / "checkpoints_cfm_rope_og" / "best.pt"),
-        "type":  "cfm",
-        "arch":  "rope_og",
-    },
-    "cfm_rope_ts": {
-        "name":  "CFM RoPE Timestamps",
-        "ckpt":  str(ROOT / "checkpoints_cfm_rope_ts" / "best.pt"),
-        "type":  "cfm",
-        "arch":  "rope_ts",
-    },
-    "cfm_kevin_dit": {
-        "name":  "CFMKevinDiT",
-        "ckpt":  str(ROOT / "checkpoints_cfm_kevin_dit" / "best_kevin_dit.pt"),
-        "type":  "cfm",
-        "arch":  "kevin_dit",
-    },
 }
 
 # ── Global state ───────────────────────────────────────────────────────────────
@@ -192,15 +174,6 @@ def load_data() -> None:
 def _build_model(arch: str) -> torch.nn.Module:
     if arch == "dit":
         return TrajectoryDiT(d_model=256, n_heads=8, n_layers=6)
-    if arch == "rope_og":
-        from models.dit_RoPE_original import TrajectoryDiT as RoPEDiT
-        return RoPEDiT(d_model=256, n_heads=8, n_layers=6)
-    if arch == "rope_ts":
-        from models.dit_RoPE_timestamps import TrajectoryDiT as RoPETSDiT
-        return RoPETSDiT(d_model=256, n_heads=8, n_layers=6)
-    if arch == "kevin_dit":
-        from models.KEVIN_DiT import TrajectoryDiT as KevinDiT
-        return KevinDiT(d_model=256, n_heads=8, n_layers=6)
     raise ValueError(f"Unknown arch: {arch}")
 
 

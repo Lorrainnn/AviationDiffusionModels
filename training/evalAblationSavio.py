@@ -9,7 +9,7 @@ several array tasks can run in parallel without clobbering each other:
     <out>/test_<model>_best_K<K>.npz       per-trajectory errors
 
 Run from training/ on Savio (the sbatch file does this):
-    python -u evalAblationSavio.py --nc_path $NC_PATH --models RoPE-TS --Ks 5,20 --out $HOME/eval_results_newSplit
+    python -u evalAblationSavio.py --nc_path $NC_PATH --models CFM-NewSplit --Ks 5,20 --out $HOME/eval_results_newSplit
 """
 import argparse, importlib, json, sys, time
 from pathlib import Path
@@ -25,9 +25,6 @@ from models.cfm import euler_sample
 # glob patterns are resolved under --ckpt_root (default: your home dir on Savio)
 RUNS = {
     "CFM-NewSplit":   ("models.dit",                  "checkpoints_cfm_newSplit*/best*.pt"),
-    "RoPE-OG":        ("models.dit_RoPE_original",    "checkpoints_cfm_rope_og_newSplit*/best*.pt"),
-    "RoPE-TS":        ("models.dit_RoPE_timestamps",  "checkpoints_cfm_rope_ts_newSplit*/best*.pt"),
-    "RoPE-TS-Impose": ("models.ditRoPETS_impose",     "checkpoints_cfm_ts_impose_newSplit*/best*.pt"),
 }
 
 

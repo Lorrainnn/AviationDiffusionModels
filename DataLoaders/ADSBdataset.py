@@ -5,8 +5,8 @@ from torch.utils.data import Dataset, DataLoader
 
 def load_netcdf(filepath):
     ds = nc.Dataset(filepath, "r")
-    trajectory = ds["trajectory"][:]
-    timestamps = ds["timestamps"][:]
+    trajectory = np.asarray(np.ma.filled(ds["trajectory"][:], np.nan))
+    timestamps = np.asarray(np.ma.filled(ds["timestamps"][:], np.nan))
     icao24 = list(ds["icao24"][:])
     stats = {
         "feature_mean": np.array(ds.feature_mean),
@@ -45,12 +45,15 @@ def normalize(trajectory, stats):
 
 
 class TrajectoryDataset(Dataset):
-    def __init__(self, trajectory, timestamps, indices, stats, obs_len=43):
+    def __init__(self, trajectory, timestamps, indices, stats, obs_len=43,
+                 aircraft_ids=None, causal_timestamps=False):
         self.trajectory = trajectory
         self.timestamps = timestamps
         self.indices    = indices
         self.stats      = stats
         self.obs_len    = obs_len
+        self.aircraft_ids = aircraft_ids
+        self.causal_timestamps = causal_timestamps
 
     def __len__(self):
         return len(self.indices)
@@ -62,16 +65,29 @@ class TrajectoryDataset(Dataset):
         obs      = traj[:self.obs_len]
         fut      = traj[self.obs_len:]
         ts       = self.timestamps[real_idx]
+        cutoff = float(ts[self.obs_len - 1])
+        if self.causal_timestamps:
+            observed_ts = ts[:self.obs_len]
+            if not np.isfinite(observed_ts).all() or np.any(np.diff(observed_ts) <= 0):
+                raise ValueError("Observed timestamps must be finite and strictly increasing")
+            cadence = np.median(np.diff(observed_ts))
+            ts = np.concatenate([observed_ts, cutoff + cadence *
+                                 np.arange(1, len(ts) - self.obs_len + 1)])
         t_rel    = ts - ts[0]
         t_rel    = (t_rel - self.stats["t_rel_mean"]) / (self.stats["t_rel_std"] + 1e-8)
-        return {
+        result = {
             "obs":   torch.tensor(obs,   dtype=torch.float32),
             "fut":   torch.tensor(fut,   dtype=torch.float32),
             "t_rel": torch.tensor(t_rel, dtype=torch.float32),
         }
+        if self.aircraft_ids is not None:
+            result["icao24"] = str(self.aircraft_ids[real_idx])
+            result["cutoff"] = cutoff
+        return result
 
 
-def get_dataloaders(filepath, batch_size=64, obs_len=43, seed=42, subset=None):
+def get_dataloaders(filepath, batch_size=64, obs_len=43, seed=42, subset=None,
+                    multimodal=False, num_workers=4, generator=None):
     np.random.seed(seed)
 
     # BUG FIX: was calling load_netcdf twice — removed duplicate call
@@ -84,16 +100,18 @@ def get_dataloaders(filepath, batch_size=64, obs_len=43, seed=42, subset=None):
 
     train_idx, val_idx, test_idx = split_by_icao(icao24, seed=seed)
 
-    train_ds = TrajectoryDataset(trajectory, timestamps, train_idx, stats, obs_len)
-    val_ds   = TrajectoryDataset(trajectory, timestamps, val_idx,   stats, obs_len)
-    test_ds  = TrajectoryDataset(trajectory, timestamps, test_idx,  stats, obs_len)
+    options = dict(aircraft_ids=icao24 if multimodal else None,
+                   causal_timestamps=multimodal)
+    train_ds = TrajectoryDataset(trajectory, timestamps, train_idx, stats, obs_len, **options)
+    val_ds   = TrajectoryDataset(trajectory, timestamps, val_idx,   stats, obs_len, **options)
+    test_ds  = TrajectoryDataset(trajectory, timestamps, test_idx,  stats, obs_len, **options)
 
-    # ADDED: num_workers=4 and pin_memory=True for faster data loading
+    # Keep CPU smoke tests and GPU jobs on the same loader implementation.
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
-                              num_workers=4, pin_memory=True)
+                              num_workers=num_workers, pin_memory=torch.cuda.is_available(), generator=generator)
     val_loader   = DataLoader(val_ds,   batch_size=batch_size, shuffle=False,
-                              num_workers=4, pin_memory=True)
+                              num_workers=num_workers, pin_memory=torch.cuda.is_available())
     test_loader  = DataLoader(test_ds,  batch_size=batch_size, shuffle=False,
-                              num_workers=4, pin_memory=True)
+                              num_workers=num_workers, pin_memory=torch.cuda.is_available())
 
     return train_loader, val_loader, test_loader

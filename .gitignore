@@ -22,3 +22,10 @@ ablation_smoke/
 flight_plots*/
 predictions_ep*/
 /predictions.html
+data/processed/
+runs/
+pretrained/
+reports/**/*.png
+reports/**/*.html
+reports/*.zip
+/reports/

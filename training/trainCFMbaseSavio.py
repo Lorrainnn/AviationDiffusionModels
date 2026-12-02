@@ -24,13 +24,14 @@ class EMA:
     def update(self, model):
         with torch.no_grad():
             for s_param, param in zip(self.shadow.parameters(), model.parameters()):
-                s_param.data = self.decay * s_param.data + (1 - self.decay) * param.data
+                if param.requires_grad:
+                    s_param.data = self.decay * s_param.data + (1 - self.decay) * param.data
 
     def __call__(self, *args, **kwargs):
         return self.shadow(*args, **kwargs)
 
 
-def validate(ema_model, val_loader, device, feat_std, max_batches=20):
+def validate(ema_model, val_loader, device, feat_std, max_batches=20, transcripts=None):
     ema_model.shadow.eval()
     total_fde = 0.0
     n_batches = 0
@@ -44,8 +45,11 @@ def validate(ema_model, val_loader, device, feat_std, max_batches=20):
             fut   = batch["fut"].to(device)
             t_rel = batch["t_rel"].to(device)
 
+            context = (ema_model.shadow.prepare_context(transcripts, batch["icao24"], batch["cutoff"])
+                       if transcripts is not None else None)
+
             preds = euler_sample(ema_model.shadow, obs, t_rel,
-                                  n_samples=5, n_steps=20, device=str(device))
+                                  n_samples=5, n_steps=20, device=str(device), text_condition=context)
 
             feat_std_xy    = torch.tensor(feat_std[:2], device=device)
             preds_xy       = preds[..., :2] * feat_std_xy
@@ -74,6 +78,8 @@ def train(
     n_layers     = 6,
     device       = "cuda",
     subset       = None,
+    transcripts_path = None,
+    bert_model = "bert-base-uncased",
 ):
     output_dir = Path(output_dir)
     output_dir.mkdir(exist_ok=True)
@@ -81,7 +87,7 @@ def train(
     print(f"Training on {device} — CFM baseline")
 
     train_loader, val_loader, test_loader = get_dataloaders(
-        nc_path, batch_size=batch_size, subset=subset,
+        nc_path, batch_size=batch_size, subset=subset, multimodal=transcripts_path is not None,
     )
 
     import netCDF4 as nc
@@ -89,18 +95,32 @@ def train(
     feat_std = np.array(ds.feature_std)
     ds.close()
 
-    model = TrajectoryDiT(d_model=d_model, n_heads=n_heads, n_layers=n_layers).to(device)
+    transcripts = None
+    model_class = TrajectoryDiT
+    model_options = {}
+    if transcripts_path is not None:
+        from DataLoaders.atc import TranscriptIndex
+        from models.atc_dit import ATCTrajectoryDiT
+        transcripts = TranscriptIndex.from_jsonl(transcripts_path)
+        model_class = ATCTrajectoryDiT
+        model_options["bert_model"] = bert_model
+    model = model_class(d_model=d_model, n_heads=n_heads, n_layers=n_layers, **model_options).to(device)
     ema   = EMA(model, decay=0.9999)
     print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}")
 
-    optimizer = AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    optimizer = AdamW((p for p in model.parameters() if p.requires_grad), lr=lr, weight_decay=weight_decay)
     scheduler = CosineAnnealingLR(optimizer, T_max=epochs)
+    conditioning_config = {"bert_model": bert_model if transcripts is not None else None,
+                           "cutoff_policy": "end_and_available_strictly_before_last_observation",
+                           "causal_timestamps": transcripts is not None}
 
     start_epoch = 0
     last_ckpt   = output_dir / "last.pt"
     if last_ckpt.exists():
         print(f"Resuming from {last_ckpt}...")
         ckpt = torch.load(last_ckpt, map_location=device)
+        if transcripts is not None and ckpt.get("conditioning_config") != conditioning_config:
+            raise ValueError("Checkpoint ATC conditioning configuration does not match this run")
         model.load_state_dict(ckpt["model_state"])
         ema.shadow.load_state_dict(ckpt["ema_state"])
         optimizer.load_state_dict(ckpt["optimizer_state"])
@@ -122,7 +142,9 @@ def train(
 
             t                 = sample_flow_time(obs.shape[0], device=str(device))
             x_t, noise, v_tgt = forward_cfm(fut, t)
-            v_pred            = model(obs, x_t, t, t_rel)
+            context = (model.prepare_context(transcripts, batch["icao24"], batch["cutoff"])
+                       if transcripts is not None else None)
+            v_pred = model(obs, x_t, t, t_rel, text_condition=context)
 
             fut_len    = fut.shape[1]
             loss_plain = nn.functional.mse_loss(v_pred, v_tgt, reduction="none")
@@ -149,15 +171,16 @@ def train(
         scheduler.step()
 
         # ── Every epoch: quick rough FDE (5 batches ~320 samples) ─────────
-        rough_fde = validate(ema, val_loader, device, feat_std, max_batches=5)
+        rough_fde = validate(ema, val_loader, device, feat_std, max_batches=5, transcripts=transcripts)
 
         # ── Every 5 epochs: proper FDE (20 batches ~1280 samples) ─────────
         if (epoch + 1) % 5 == 0:
-            proper_fde = validate(ema, val_loader, device, feat_std, max_batches=20)
+            proper_fde = validate(ema, val_loader, device, feat_std, max_batches=20, transcripts=transcripts)
             print(f"Epoch {epoch+1:03d} | loss {avg_loss:.4f} | "
                   f"rough FDE {rough_fde:.1f}m | proper FDE {proper_fde:.1f}m")
 
             checkpoint = {
+                "conditioning_config": conditioning_config,
                 "epoch":           epoch,
                 "model_state":     model.state_dict(),
                 "ema_state":       ema.shadow.state_dict(),
@@ -174,6 +197,7 @@ def train(
             print(f"Epoch {epoch+1:03d} | loss {avg_loss:.4f} | rough FDE {rough_fde:.1f}m")
 
             checkpoint = {
+                "conditioning_config": conditioning_config,
                 "epoch":           epoch,
                 "model_state":     model.state_dict(),
                 "ema_state":       ema.shadow.state_dict(),
@@ -194,6 +218,8 @@ if __name__ == "__main__":
     parser.add_argument("--n_layers", type=int, default=6)
     parser.add_argument("--subset", type=int, default=None,
                          help="Limit to N samples; omit for the full dataset")
+    parser.add_argument("--transcripts_path", help="Point-in-time ATC JSONL; enables frozen BERT")
+    parser.add_argument("--bert_model", default="bert-base-uncased")
     args = parser.parse_args()
 
     train(
@@ -204,4 +230,6 @@ if __name__ == "__main__":
         d_model    = args.d_model,
         n_layers   = args.n_layers,
         subset     = args.subset,
+        transcripts_path = args.transcripts_path,
+        bert_model = args.bert_model,
     )

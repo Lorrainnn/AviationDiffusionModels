@@ -9,7 +9,7 @@ rows = [json.load(open(f)) for f in glob.glob(str(d / "summary_*_K*.json"))]
 if not rows:
     sys.exit(f"no summary_*_K*.json in {d}")
 
-order = ["CFM-NewSplit", "RoPE-OG", "RoPE-TS", "RoPE-TS-Impose"]
+order = ["CFM-NewSplit"]
 for K in sorted({r["K"] for r in rows}):
     print(f"\n### K={K} (best of {K}), test split\n"
           "| model | epoch | minADE | minFDE | median minFDE | p90 | meanADE | meanFDE |\n|---|---|---|---|---|---|---|---|")

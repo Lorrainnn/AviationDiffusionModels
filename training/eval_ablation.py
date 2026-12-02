@@ -1,8 +1,8 @@
 """
-eval_ablation.py - evaluate Sinusoidal / RoPE-OG / RoPE-TS the same way.
+eval_ablation.py - evaluate baseline CFM checkpoints.
 
 Put it next to your train scripts and run from the folder you trained in
-(so checkpoints_cfm, checkpoints_cfm_rope_og, checkpoints_cfm_rope_ts resolve):
+(so relative checkpoint paths resolve):
 
     python eval_ablation.py --nc_path path\\to\\data.nc --subset 100000
 
@@ -21,18 +21,9 @@ from DataLoaders.ADSBdatasetBase import get_dataloaders   # new (mentor's) fligh
 from models.cfm import euler_sample
 
 RUNS = {
-    #"Sinusoidal": ("models.dit", {
-    #    "best": "checkpoints_cfm/best.pt",
-    #    "last": "checkpoints_cfm/last.pt"}),
     "CFM-NewSplit": ("models.dit", {
         "best": "checkpoints_cfm_newSplit/best_cfm_newsplit_s0.pt",
         "last": "checkpoints_cfm_newSplit/last_cfm_newsplit_s0.pt"}),
-    #"RoPE-OG": ("models.dit_RoPE_original", {
-    #    "best": "checkpoints_cfm_rope_og/best_rope_og.pt",
-    #    "last": "checkpoints_cfm_rope_og/last_rope_og.pt"}),
-    #"RoPE-TS": ("models.dit_RoPE_timestamps", {
-    #    "best": "checkpoints_cfm_rope_ts/best_rope_ts.pt",
-    #    "last": "checkpoints_cfm_rope_ts/last_rope_ts.pt"}),
 }
 
 
