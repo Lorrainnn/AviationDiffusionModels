@@ -1,24 +1,42 @@
+# Local environments and generated files
+.venv/
 __pycache__/
 *.py[cod]
-*.pyo
-.venv/
-# Data: raw ADS-B CSVs and built NetCDF datasets
-Data/adsb/
-*.nc
-*.csv
-*.parquet
-checkpoints/
-checkpoints_cfm/
-checkpoints_cfm_kevin_dit/
-checkpoints_cfm_rope_og/
-checkpoints_cfm_rope_ts/
-checkpoints_cfm_newSplit/
-checkpoints_cfm_rope_og_newSplit/
-checkpoints_cfm_rope_ts_newSplit/
+.DS_Store
+/.local_archive/
+/tmp/
+/logs/
+/runs/
+/pretrained/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
 
-# Generated experiment results and prediction visualizations (at any depth)
+# Raw data, processed trajectory bundles, weights and sampled forecasts
+*.parquet
+*.nc
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npz
+Data/adsb/
+Data/processed/
+data/processed/
+checkpoints*/
 ablation_results*/
 ablation_smoke/
 flight_plots*/
 predictions_ep*/
 /predictions.html
+
+# Research artifacts stay local until their redistribution scope is confirmed.
+# The source dataset and transcript-bearing report are internal research only.
+/reports/
+/output/
+/data/raw/
+**/transcripts.jsonl
+**/sample_manifest.csv
+**/raw_manifest.json
