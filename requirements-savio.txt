@@ -1,0 +1,6 @@
+# Reuse Savio's existing PyTorch 2.3.1+cu118 with compatible NumPy/Arrow wheels.
+-r requirements-pilot.txt
+numpy<2
+pyarrow<20
+transformers==4.46.3
+huggingface-hub==0.36.0

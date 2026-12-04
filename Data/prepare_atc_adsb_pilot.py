@@ -1,4 +1,4 @@
-"""Convert one local Parquet shard into a shared, causal A/B/C Pilot dataset."""
+"""Convert selected Parquet shards once into a shared, causal trajectory dataset."""
 import argparse
 from collections import Counter
 import csv
@@ -6,6 +6,9 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import glob
+import tempfile
+import re
 
 import netCDF4 as nc
 import numpy as np
@@ -60,21 +63,78 @@ def make_window(row):
     return np.concatenate([obs,fut]).astype('f4'), np.concatenate([obs_ts,fut_ts]), (lat0,lon0)
 
 
-def prepare(source, output):
-    source, output = Path(source), Path(output)
+def prepare(source, output, *, dataset_id=None, dataset_revision=None, source_manifest=None):
+    """Stream raw columns; deduplicate, split and fit statistics globally."""
+    manifest = None
+    if source_manifest is not None:
+        manifest_path = Path(source_manifest)
+        manifest = json.loads(manifest_path.read_text())
+        if source is not None:
+            raise ValueError('Choose source files or a source manifest, not both')
+        if dataset_id not in (None, manifest['dataset_id']) or dataset_revision not in (None, manifest['dataset_revision']):
+            raise ValueError('Source manifest and requested dataset provenance disagree')
+        dataset_id, dataset_revision = manifest['dataset_id'], manifest['dataset_revision']
+        source = []
+        for record in manifest['files']:
+            name = Path(record['file'])
+            if name.is_absolute() or '..' in name.parts or name.parts[0] != 'pairs':
+                raise ValueError('Manifest must select relative pairs paths')
+            source.append(manifest_path.parent / name)
+    requested = [source] if isinstance(source, (str, Path)) else list(source)
+    sources = set()
+    for item in requested:
+        path = Path(item)
+        matches = list(path.glob('*.parquet')) if path.is_dir() else [Path(p) for p in glob.glob(str(item))]
+        if not matches:
+            raise ValueError(f'No Parquet inputs matched: {item}')
+        sources.update(p.resolve() for p in matches)
+    sources = sorted(sources)
+    if not sources or any(p.suffix != '.parquet' or not p.is_file() for p in sources):
+        raise ValueError('Inputs must be Parquet files')
+    output = Path(output)
     if output.exists() and any(output.iterdir()):
         raise ValueError('Output directory must be empty; use a new dataset version')
-    output.mkdir(parents=True, exist_ok=True)
+    provenance = [dict(file=p.name, sha256=sha256(p)) for p in sources]
+    if manifest is not None:
+        expected = {Path(r['file']).name:r['sha256'] for r in manifest['files']}
+        if {r['file']:r['sha256'] for r in provenance} != expected:
+            raise ValueError('Source manifest checksum mismatch')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.preprocess-', dir=output.parent) as tmp:
+        stage = Path(tmp) / 'bundle'
+        stage.mkdir()
+        metadata = _prepare(sources, stage, provenance, dataset_id, dataset_revision)
+        if output.exists():
+            output.rmdir()
+        stage.replace(output)
+    print(json.dumps(metadata, indent=2))
+    return metadata
+
+
+def _prepare(sources, output, provenance, dataset_id, dataset_revision):
     columns=['segment_id','epoch_end','text','matched','track','airport','recording_id']
-    rows=pq.read_table(source, columns=columns).to_pylist()
-    accepted=[]; events=[]; seen=set(); seen_events=set(); rejected=Counter()
-    for row in sorted(rows, key=lambda r:r['segment_id']):
+    accepted=[]; events=[]; seen=set(); seen_events={}; rejected=Counter(); rows_read=0
+    def rows():
+        for source in sources:
+            for batch in pq.ParquetFile(source).iter_batches(batch_size=256, columns=columns):
+                yield from batch.to_pylist()
+    for row in rows():
+        rows_read += 1
         identity=row['matched'] or {}; aircraft=identity.get('icao24')
         if not aircraft or not row['text'] or not row['track']:
             rejected['missing_identity_text_track']+=1;continue
+        aircraft=str(aircraft).strip().lower()
+        if not re.fullmatch('[0-9a-f]{6}',aircraft):
+            rejected['invalid_icao24']+=1;continue
+        row['matched']=dict(identity,icao24=aircraft)
+        if not np.isfinite(float(row['epoch_end'])):
+            rejected['invalid_transcript_timestamp']+=1;continue
+        event=dict(icao24=aircraft,text=row['text'],end_time=float(row['epoch_end']),available_at=float(row['epoch_end'])+5)
+        if row['segment_id'] in seen_events and seen_events[row['segment_id']] != event:
+            raise ValueError(f'Conflicting transcript identity/content: {row["segment_id"]}')
         if row['segment_id'] not in seen_events:
-            events.append(dict(icao24=aircraft,text=row['text'],end_time=float(row['epoch_end']),available_at=float(row['epoch_end'])+5))
-            seen_events.add(row['segment_id'])
+            events.append(event)
+            seen_events[row['segment_id']] = event
         try:
             states,times,origin=make_window(row)
         except (ValueError,KeyError,TypeError,IndexError) as exc:
@@ -83,9 +143,12 @@ def prepare(source, output):
         if key in seen:
             rejected['duplicate_aircraft_cutoff']+=1;continue
         seen.add(key)
-        accepted.append((row,states,times,origin))
+        # Retain small provenance fields, not the original raw trajectory JSON.
+        accepted.append(({k:row[k] for k in ['segment_id','matched','airport','recording_id']},states,times,origin))
     if not accepted:
         raise ValueError('No valid windows')
+    accepted.sort(key=lambda r:(r[0]['segment_id'],r[0]['matched']['icao24'],r[2][42]))
+    events.sort(key=lambda r:(r['icao24'],r['available_at'],r['text']))
     data=np.stack([r[1] for r in accepted]);times=np.stack([r[2] for r in accepted])
     aircraft=[r[0]['matched']['icao24'] for r in accepted]
     split_indices=split_by_icao(aircraft,seed=42)
@@ -113,7 +176,8 @@ def prepare(source, output):
         writer=csv.writer(stream);writer.writerow(['sample_index','sample_id','icao24','cutoff','split','airport','recording_id'])
         for i,(row,_,ts,_) in enumerate(accepted):
             writer.writerow([i,row['segment_id'],aircraft[i],ts[42],['train','val','test'][split[i]],row['airport'],row['recording_id']])
-    metadata=dict(version='pilot-v1',source_file=source.name,source_sha256=sha256(source),rows_read=len(rows),windows=len(data),
+    metadata=dict(version='pilot-v2',dataset_id=dataset_id,dataset_revision=dataset_revision,
+        sources=provenance,rows_read=rows_read,windows=len(data),
         split_rows=dict(zip(['train','val','test'],map(len,split_indices))),split_seed=42,rejected=dict(rejected),
         protocol=dict(grid_seconds=4,obs_len=43,fut_len=43,simulated_transcript_latency_seconds=5,max_interpolation_gap_seconds=8,
                       cutoff='first actual ADS-B point strictly after epoch_end+5',projection='local equirectangular; origin at observed cutoff',
@@ -122,12 +186,16 @@ def prepare(source, output):
         limitations=['Matched identity and upstream trajectory/ASR causality are inherited and not independently verified.','Transcript latency is simulated, not a measured online guarantee.','No audio or post-hoc verification fields are used.'])
     metadata['files']={f:sha256(output/f) for f in ['pilot.nc','transcripts.jsonl','sample_manifest.csv']}
     (output/'metadata.json').write_text(json.dumps(metadata,indent=2))
-    (output/'README.md').write_text('---\npretty_name: ATC ADS-B Pilot v1\ntask_categories:\n- other\n---\n# ATC ADS-B Pilot v1\n\nPrivate derived research artifact. '+str(len(data))+' shared windows for experiments A/B/C.\n\nSee metadata.json for checksums, train-only normalization, simulated latency, projection, rejection counts and provenance limitations. No audio is included. Upstream licensing and redistribution permission must be confirmed before upload; no new license is asserted.\n')
-    print(json.dumps(metadata,indent=2));return metadata
+    (output/'README.md').write_text('# Shared ATC ADS-B trajectories\n\n'+str(len(data))+' windows for comparable A/B experiments; format pilot-v2.\n\nSee metadata.json for source revision/checksums, global split, train-only normalization, protocol and provenance limitations. No audio is included. Keep private within the source collaboration; no upload or redistribution is part of this workflow.\n')
+    return metadata
 
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--source',type=Path,default=Path('train-00000-of-00023.parquet'))
+    inputs=parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument('--source',nargs='+',help='Files, directories or quoted Parquet globs; processed together')
+    inputs.add_argument('--source-manifest',type=Path,help='Exact shard selection and checksums from download_pairs.py')
     parser.add_argument('--output',type=Path,default=Path('data/processed/atc_adsb_pilot_v1'))
-    args=parser.parse_args();prepare(args.source,args.output)
+    parser.add_argument('--dataset-id')
+    parser.add_argument('--dataset-revision')
+    args=parser.parse_args();prepare(args.source,args.output,dataset_id=args.dataset_id,dataset_revision=args.dataset_revision,source_manifest=args.source_manifest)

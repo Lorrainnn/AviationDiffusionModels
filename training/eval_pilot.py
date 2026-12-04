@@ -7,7 +7,7 @@ import numpy as np
 import torch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from DataLoaders.atc import TranscriptIndex
-from training.train_pilot import build_model,evaluate,load_data
+from training.train_pilot import build_model,evaluate,load_data,bert_assets
 
 
 def main():
@@ -23,6 +23,8 @@ def main():
     checkpoint=torch.load(args.checkpoint,map_location='cpu',weights_only=False);config=checkpoint['config']
     loaders,metadata,std,_=load_data(args.data_dir,args.batch_size,args.num_workers)
     if config['dataset_files']!=metadata['files']:raise ValueError('Checkpoint and dataset checksums disagree')
+    if config.get('bert_assets') and bert_assets(args.bert_model or config['bert_model'])!=config['bert_assets']:
+        raise ValueError('Checkpoint and BERT/tokenizer assets disagree')
     model=build_model(config,args.bert_model).to(device);model.load_state_dict(checkpoint['ema_state'])
     transcripts=TranscriptIndex.from_jsonl(args.data_dir/'transcripts.jsonl',lookback_seconds=config['text_lookback']) if config['experiment']!='A' else None
     metrics,arrays=evaluate(model,loaders[1 if args.split=='val' else 2],std,device,transcripts,

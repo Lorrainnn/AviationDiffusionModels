@@ -65,6 +65,19 @@ def build_model(config,bert_override=None):
                             fine_tune_bert=config['experiment']=='C',max_text_length=config['max_text_length'])
 
 
+def bert_assets(folder):
+    """Verify the pinned local model and tokenizer before training or evaluation."""
+    folder=Path(folder)
+    manifest=json.loads((folder/'asset_manifest.json').read_text())
+    actual={p.name for p in folder.iterdir() if p.is_file() and p.name!='asset_manifest.json'}
+    if not manifest['files'] or actual!=set(manifest['files']):
+        raise ValueError('BERT asset inventory differs from its manifest')
+    for name,expected in manifest['files'].items():
+        if Path(name).name != name or sha256(folder/name)!=expected:
+            raise ValueError(f'BERT asset checksum mismatch: {name}')
+    return manifest
+
+
 def text_context(model,batch,transcripts,device):
     if transcripts is None:return None
     # BERT dropout in C must not perturb the trajectory model's RNG stream.
@@ -74,17 +87,23 @@ def text_context(model,batch,transcripts,device):
 
 @torch.no_grad()
 def evaluate(model,loader,std,device,transcripts=None,K=5,steps=20,seed=123,max_batches=0):
-    model.eval();results={k:[] for k in ['FDE1','minFDE','meanFDE','minADE','meanADE']}
-    indices=[];scale=torch.as_tensor(std[:2],device=device)
+    model.eval();results={k:[] for k in ['FDE1','minFDE','meanFDE','minADE','meanADE',
+                                       'verticalADE','verticalFDE','verticalMinADE','verticalMinFDE']}
+    indices=[];scale=torch.as_tensor(std[:3],device=device)
     with isolated_rng(device,seed):
         for i,batch in enumerate(loader):
             if max_batches and i>=max_batches:break
             obs,fut,trel=(batch[k].to(device) for k in ['obs','fut','t_rel'])
             context=text_context(model,batch,transcripts,device)
             predictions=euler_sample(model,obs,trel,n_samples=K,n_steps=steps,device=device,text_condition=context)
-            errors=torch.linalg.vector_norm((predictions[...,:2]-fut[None,...,:2])*scale,dim=-1)
+            delta=(predictions[...,:3]-fut[None,...,:3])*(scale+1e-8)
+            errors=torch.linalg.vector_norm(delta[...,:2],dim=-1)
             fde=errors[:,:,-1];ade=errors.mean(-1)
             values=dict(FDE1=fde[0],minFDE=fde.min(0).values,meanFDE=fde.mean(0),minADE=ade.min(0).values,meanADE=ade.mean(0))
+            vertical=delta[...,2].abs();vade=vertical.mean(-1);vfde=vertical[:,:,-1]
+            # Each minimum selects one complete sampled trajectory per window.
+            values.update(verticalADE=vade.mean(0),verticalFDE=vfde.mean(0),
+                          verticalMinADE=vade.min(0).values,verticalMinFDE=vfde.min(0).values)
             for name,value in values.items():results[name].extend(value.cpu().tolist())
             indices.extend(loader.dataset.indices[i*loader.batch_size:i*loader.batch_size+len(obs)])
     if not indices:raise ValueError('Evaluation split is empty')
@@ -111,6 +130,10 @@ def train(args):
     config=vars(args).copy();config={k:str(v) if isinstance(v,Path) else v for k,v in config.items()}
     config={k:v for k,v in config.items() if k not in ['data_dir','output_dir','resume','device','num_workers']}
     config.update(dataset_files=metadata['files'],split_seed=metadata['split_seed'],text_lookback=168)
+    if args.experiment!='A':
+        manifest=Path(args.bert_model)/'asset_manifest.json'
+        if manifest.is_file():config['bert_assets']=bert_assets(args.bert_model)
+        elif args.device!='cpu':raise ValueError('GPU runs require pinned local BERT assets from scripts/prepare_bert.py')
     seed_all(args.seed)
     model=build_model(config).to(device)
     ema=EMA(model);ema.shadow.requires_grad_(False)
@@ -134,7 +157,10 @@ def train(args):
     seed_all(args.seed+1)
     if args.resume:
         checkpoint=torch.load(output/'last.pt',map_location='cpu',weights_only=False)
-        if checkpoint['config']!=config:raise ValueError('Resume config/dataset differs; retain original run settings')
+        saved=checkpoint['config'].copy();current=config.copy()
+        if saved.get('bert_assets') and saved.get('bert_assets')==current.get('bert_assets'):
+            saved.pop('bert_model',None);current.pop('bert_model',None)
+        if saved!=current:raise ValueError('Resume config/dataset differs; retain original run settings')
         model.load_state_dict(checkpoint['model_state']);ema.shadow.load_state_dict(checkpoint['ema_state'])
         optimizer.load_state_dict(checkpoint['optimizer_state']);scheduler.load_state_dict(checkpoint['scheduler_state'])
         start_epoch=checkpoint['epoch']+1;global_step=checkpoint['global_step'];best=checkpoint['best_minFDE']
@@ -142,6 +168,7 @@ def train(args):
         torch.set_rng_state(checkpoint['torch_rng']);np.random.set_state(checkpoint['numpy_rng']);random.setstate(checkpoint['python_rng'])
         if device.type=='cuda' and checkpoint['cuda_rng'] is not None:torch.cuda.set_rng_state_all(checkpoint['cuda_rng'])
     (output/'run_config.json').write_text(json.dumps(dict(config,device=str(device),effective_warmup_steps=warmup),indent=2))
+    if device.type=='cuda':torch.cuda.reset_peak_memory_stats(device)
     print(json.dumps(dict(experiment=args.experiment,device=str(device),train=len(train_loader.dataset),val=len(val_loader.dataset),trainable_parameters=sum(p.numel() for p in model.parameters() if p.requires_grad),warmup_steps=warmup)),flush=True)
     for epoch in range(start_epoch,args.epochs):
         model.train();loss_sum=0.;count=0
@@ -172,6 +199,7 @@ def train(args):
         if improved:
             torch.save(checkpoint,output/'best.tmp');(output/'best.tmp').replace(output/'best.pt')
         record=dict(epoch=epoch+1,global_step=global_step,train_loss=loss_sum/count,validation=metrics)
+        if device.type=='cuda':record['peak_cuda_memory_bytes']=torch.cuda.max_memory_allocated(device)
         with open(output/'metrics.jsonl','a') as stream:stream.write(json.dumps(record)+'\n')
         print(json.dumps(record),flush=True)
     return output/'last.pt'

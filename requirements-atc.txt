@@ -1,2 +1,0 @@
--r ui/requirements.txt
-transformers>=4.40,<5

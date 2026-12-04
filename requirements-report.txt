@@ -1,0 +1,2 @@
+# Regenerate the self-contained HTML from the final Markdown and figure assets.
+Markdown>=3.7,<4
